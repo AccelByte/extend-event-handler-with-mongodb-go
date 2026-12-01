@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"extend-event-handler-with-mongodb-go/pkg/dedup"
+	"extend-event-handler-with-mongodb-go/pkg/observability"
 	"extend-event-handler-with-mongodb-go/pkg/storage"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Processor handles async processing of telemetry events
@@ -26,7 +30,7 @@ type Processor[T storage.Deduplicatable] struct {
 	flushInterval time.Duration
 
 	// Components
-	inputChan    chan T
+	inputChan    chan queued[T]
 	plugins      []storage.StoragePlugin[T]
 	deduplicator dedup.Deduplicator[T]
 	logger       *slog.Logger
@@ -41,6 +45,13 @@ type Processor[T storage.Deduplicatable] struct {
 	eventsProcessed  atomic.Uint64
 	eventsDuplicated atomic.Uint64
 	eventsDropped    atomic.Uint64
+}
+
+// queued is an event waiting to be processed, with the span of the request that submitted it, so
+// the batch that processes the event can link back to that request.
+type queued[T any] struct {
+	event T
+	link  trace.Link
 }
 
 // Config holds processor configuration
@@ -64,7 +75,7 @@ func NewProcessor[T storage.Deduplicatable](
 		workers:       config.Workers,
 		batchSize:     config.BatchSize,
 		flushInterval: config.FlushInterval,
-		inputChan:     make(chan T, config.ChannelBuffer),
+		inputChan:     make(chan queued[T], config.ChannelBuffer),
 		plugins:       plugins,
 		deduplicator:  deduplicator,
 		logger:        logger.With("component", "processor"),
@@ -102,7 +113,7 @@ func (p *Processor[T]) worker(id int) {
 	batcher := NewBatcher(
 		p.batchSize,
 		p.flushInterval,
-		func(batch []T) {
+		func(batch []queued[T]) {
 			p.processBatch(logger, batch)
 		},
 	)
@@ -131,13 +142,33 @@ func (p *Processor[T]) worker(id int) {
 	}
 }
 
-// processBatch distributes a batch of events to all storage plugins in parallel
-func (p *Processor[T]) processBatch(logger *slog.Logger, batch []T) {
+// processBatch distributes a batch of events to all storage plugins in parallel.
+//
+// A batch holds events submitted by many requests, so it is traced as its own operation, with a
+// link to the request span of each event.
+func (p *Processor[T]) processBatch(logger *slog.Logger, batch []queued[T]) {
 	if len(batch) == 0 {
 		return
 	}
 
-	logger.Debug("processing batch", "size", len(batch))
+	events := make([]T, len(batch))
+	links := make([]trace.Link, 0, len(batch))
+	for i, item := range batch {
+		events[i] = item.event
+		if item.link.SpanContext.IsValid() {
+			links = append(links, item.link)
+		}
+	}
+
+	ctx, span := observability.StartSpan(p.ctx, "Processor.processBatch",
+		trace.WithNewRoot(),
+		trace.WithLinks(links...),
+		trace.WithAttributes(attribute.Int(observability.AttrBatchEventCount, len(batch))),
+	)
+	defer span.End()
+	ctx = observability.ContextWithLogger(ctx, logger)
+
+	logger.DebugContext(ctx, "processing batch", "size", len(batch))
 
 	// Fan out to all plugins in parallel
 	var wg sync.WaitGroup
@@ -146,7 +177,7 @@ func (p *Processor[T]) processBatch(logger *slog.Logger, batch []T) {
 		wg.Add(1)
 		go func(plugin storage.StoragePlugin[T]) {
 			defer wg.Done()
-			p.writeToPlugin(logger, plugin, batch)
+			p.writeToPlugin(ctx, logger, plugin, events)
 		}(plugin)
 	}
 
@@ -155,11 +186,11 @@ func (p *Processor[T]) processBatch(logger *slog.Logger, batch []T) {
 	// Update metrics
 	p.eventsProcessed.Add(uint64(len(batch)))
 
-	logger.Debug("batch processing complete", "size", len(batch))
+	logger.DebugContext(ctx, "batch processing complete", "size", len(batch))
 }
 
 // writeToPlugin writes a batch of events to a single storage plugin
-func (p *Processor[T]) writeToPlugin(logger *slog.Logger, plugin storage.StoragePlugin[T], batch []T) {
+func (p *Processor[T]) writeToPlugin(ctx context.Context, logger *slog.Logger, plugin storage.StoragePlugin[T], batch []T) {
 	// Filter events for this plugin
 	filtered := make([]T, 0, len(batch))
 	for _, event := range batch {
@@ -169,51 +200,61 @@ func (p *Processor[T]) writeToPlugin(logger *slog.Logger, plugin storage.Storage
 	}
 
 	if len(filtered) == 0 {
-		logger.Debug("no events passed filter",
+		logger.DebugContext(ctx, "no events passed filter",
 			"plugin", plugin.Name(),
 			"total", len(batch))
 		return
 	}
 
+	ctx, span := observability.StartSpan(ctx, "Processor.writeToPlugin", trace.WithAttributes(
+		attribute.String(observability.AttrStoragePlugin, plugin.Name()),
+		attribute.Int(observability.AttrBatchEventCount, len(filtered)),
+	))
+	defer span.End()
+
 	// Write batch with timeout
-	ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	start := time.Now()
 	count, err := plugin.WriteBatch(ctx, filtered)
 	duration := time.Since(start)
 
+	span.SetAttributes(attribute.Int(observability.AttrStorageWrittenCount, count))
+
 	if err != nil {
-		logger.Error("failed to write batch",
-			"plugin", plugin.Name(),
-			"error", err,
-			"attempted", len(filtered),
-			"succeeded", count,
-			"duration", duration)
+		observability.RecordError(ctx, err, "failed to write batch",
+			slog.String("plugin", plugin.Name()),
+			slog.Int("attempted", len(filtered)),
+			slog.Int("succeeded", count),
+			slog.Duration("duration", duration))
 		return
 	}
 
-	logger.Info("batch written successfully",
+	logger.InfoContext(ctx, "batch written successfully",
 		"plugin", plugin.Name(),
 		"count", count,
 		"duration", duration)
 }
 
 // Submit queues an event for async processing
-// Returns immediately after queuing (non-blocking for caller)
-func (p *Processor[T]) Submit(event T) error {
+// Returns immediately after queuing (non-blocking for caller). ctx is the request's context: its
+// span is linked from the batch that later processes the event.
+func (p *Processor[T]) Submit(ctx context.Context, event T) error {
+	item := queued[T]{event: event, link: trace.Link{SpanContext: trace.SpanContextFromContext(ctx)}}
+
 	// Check for duplicates if deduplicator is configured
 	if p.deduplicator != nil {
-		ctx, cancel := context.WithTimeout(p.ctx, 100*time.Millisecond)
+		dedupCtx, cancel := context.WithTimeout(p.ctx, 100*time.Millisecond)
 		defer cancel()
 
-		isDupe, err := p.deduplicator.IsDuplicate(ctx, event)
+		isDupe, err := p.deduplicator.IsDuplicate(dedupCtx, event)
 		if err != nil {
-			p.logger.Warn("deduplication check failed, processing anyway",
+			p.logger.WarnContext(ctx, "deduplication check failed, processing anyway",
 				"error", err,
 				"event_key", event.DeduplicationKey())
 		} else if isDupe {
-			p.logger.Debug("duplicate event detected, skipping",
+			p.logger.DebugContext(ctx, "duplicate event detected, skipping",
 				"event_key", event.DeduplicationKey())
 
 			p.eventsDuplicated.Add(1)
@@ -221,8 +262,8 @@ func (p *Processor[T]) Submit(event T) error {
 		}
 
 		// Mark as seen
-		if err := p.deduplicator.Mark(ctx, event); err != nil {
-			p.logger.Warn("failed to mark event as seen",
+		if err := p.deduplicator.Mark(dedupCtx, event); err != nil {
+			p.logger.WarnContext(ctx, "failed to mark event as seen",
 				"error", err)
 			// Continue processing even if mark fails
 		}
@@ -230,19 +271,19 @@ func (p *Processor[T]) Submit(event T) error {
 
 	// Try to submit to channel
 	select {
-	case p.inputChan <- event:
+	case p.inputChan <- item:
 		p.eventsReceived.Add(1)
 		return nil
 
 	default:
 		// Channel full - apply backpressure
-		p.logger.Warn("input channel full, applying backpressure",
+		p.logger.WarnContext(ctx, "input channel full, applying backpressure",
 			"queue_depth", len(p.inputChan),
 			"capacity", cap(p.inputChan))
 
 		// Block until space available (adds latency but preserves data)
 		select {
-		case p.inputChan <- event:
+		case p.inputChan <- item:
 			p.eventsReceived.Add(1)
 			return nil
 

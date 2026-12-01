@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
 
 	"extend-event-handler-with-mongodb-go/internal/bootstrap"
 	"extend-event-handler-with-mongodb-go/internal/server"
 	"extend-event-handler-with-mongodb-go/pkg/config"
+	"extend-event-handler-with-mongodb-go/pkg/observability"
 	oauthpb "extend-event-handler-with-mongodb-go/pkg/pb/accelbyte-asyncapi/iam/oauth/v1"
 	statistic "extend-event-handler-with-mongodb-go/pkg/pb/accelbyte-asyncapi/social/statistic/v1"
 	"extend-event-handler-with-mongodb-go/pkg/service"
@@ -46,8 +46,11 @@ func New(ctx context.Context) (*Application, error) {
 	app.config = appCfg
 
 	// Setup logger
-	app.logger = setupLogger(appCfg.Server.LogLevel)
+	app.logger = observability.InitLogging(appCfg.Server.LogFormat, appCfg.Server.LogLevel)
 	app.logger.Info("configuration loaded from environment variables")
+
+	// Setup telemetry (tracing) before IAM, so the AGS SDK clients use the tracing HTTP transport
+	app.shutdownTracer = server.SetupTelemetry(ctx, "extend-app-event-handler-mongodb", app.logger)
 
 	// Initialize IAM
 	iamServices, err := bootstrap.InitializeIAM(ctx, app.logger)
@@ -55,13 +58,6 @@ func New(ctx context.Context) (*Application, error) {
 		return nil, fmt.Errorf("failed to initialize IAM: %w", err)
 	}
 	app.iamServices = iamServices
-
-	// Setup telemetry (tracing)
-	shutdownTracer, err := server.SetupTelemetry(ctx, "extend-app-service-extension", app.logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed to setup telemetry: %w", err)
-	}
-	app.shutdownTracer = shutdownTracer
 
 	// Initialize storage plugins
 	plugins, err := bootstrap.InitializeStoragePlugins(ctx, appCfg, app.logger)
@@ -157,28 +153,4 @@ func (app *Application) Shutdown(ctx context.Context) {
 	}
 
 	app.logger.Info("graceful shutdown complete")
-}
-
-func setupLogger(logLevel string) *slog.Logger {
-	slogLevel := parseSlogLevel(logLevel)
-	opts := &slog.HandlerOptions{Level: slogLevel}
-	handler := slog.NewJSONHandler(os.Stdout, opts)
-	logger := slog.New(handler)
-	slog.SetDefault(logger)
-	return logger
-}
-
-func parseSlogLevel(levelStr string) slog.Level {
-	switch strings.ToLower(levelStr) {
-	case "debug":
-		return slog.LevelDebug
-	case "info":
-		return slog.LevelInfo
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error", "fatal", "panic":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
 }

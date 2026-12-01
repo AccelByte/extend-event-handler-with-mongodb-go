@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"extend-event-handler-with-mongodb-go/pkg/events"
+	"extend-event-handler-with-mongodb-go/pkg/observability"
 	statistic "extend-event-handler-with-mongodb-go/pkg/pb/accelbyte-asyncapi/social/statistic/v1"
 	"extend-event-handler-with-mongodb-go/pkg/processor"
 
@@ -44,6 +45,7 @@ func (s *StatItemUpdatedService) OnMessage(ctx context.Context, req *statistic.S
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
+	ctx = tagEvent(ctx, s.logger, req)
 
 	// Use namespace from the event envelope; fall back to the service namespace.
 	namespace := req.Namespace
@@ -72,9 +74,8 @@ func (s *StatItemUpdatedService) OnMessage(ctx context.Context, req *statistic.S
 		},
 	}
 
-	if err := s.proc.Submit(event); err != nil {
-		s.logger.Error("failed to submit stat_item_updated event",
-			"error", err, "namespace", event.Namespace, "user_id", event.UserID)
+	if err := s.proc.Submit(ctx, event); err != nil {
+		observability.RecordError(ctx, err, "failed to submit stat_item_updated event")
 		return nil, status.Error(codes.Internal, "failed to process event")
 	}
 
