@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"extend-event-handler-with-mongodb-go/pkg/events"
+	"extend-event-handler-with-mongodb-go/pkg/observability"
 	oauthpb "extend-event-handler-with-mongodb-go/pkg/pb/accelbyte-asyncapi/iam/oauth/v1"
 	"extend-event-handler-with-mongodb-go/pkg/processor"
 
@@ -44,6 +45,7 @@ func (s *OauthTokenGeneratedService) OnMessage(ctx context.Context, req *oauthpb
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
+	ctx = tagEvent(ctx, s.logger, req)
 
 	namespace := req.Namespace
 	if namespace == "" {
@@ -72,9 +74,8 @@ func (s *OauthTokenGeneratedService) OnMessage(ctx context.Context, req *oauthpb
 		Payload:         payload,
 	}
 
-	if err := s.proc.Submit(event); err != nil {
-		s.logger.Error("failed to submit oauth_token_generated event",
-			"error", err, "namespace", event.Namespace, "user_id", event.UserID)
+	if err := s.proc.Submit(ctx, event); err != nil {
+		observability.RecordError(ctx, err, "failed to submit oauth_token_generated event")
 		return nil, status.Error(codes.Internal, "failed to process event")
 	}
 

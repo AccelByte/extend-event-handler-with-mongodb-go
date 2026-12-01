@@ -6,46 +6,44 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
-	"strings"
 
-	"extend-event-handler-with-mongodb-go/pkg/common"
-
-	"go.opentelemetry.io/contrib/propagators/b3"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
+	"extend-event-handler-with-mongodb-go/pkg/observability"
 )
 
-// SetupTelemetry initializes OpenTelemetry tracer and propagators
-func SetupTelemetry(ctx context.Context, serviceName string, logger *slog.Logger) (func(context.Context) error, error) {
-	// Set service name from environment if available
+// SetupTelemetry sets up tracing and returns its shutdown function. Observability never blocks
+// boot: tracing stays disabled when no OTLP endpoint is configured, and a failure to set it up is
+// logged as a warning.
+//
+// Call it before any AGS SDK client is created, so their HTTP calls go through the tracing round
+// tripper installed here.
+func SetupTelemetry(ctx context.Context, serviceName string, logger *slog.Logger) func(context.Context) error {
+	// service.name is OTEL_SERVICE_NAME verbatim, so every language reports the same name for the
+	// same app. The Extend platform sets it to the app name.
 	if val := os.Getenv("OTEL_SERVICE_NAME"); val != "" {
-		serviceName = "extend-app-se-" + strings.ToLower(val)
+		serviceName = val
 	}
 
-	tracerProvider, err := common.NewTracerProvider(serviceName)
+	version := os.Getenv("APP_VERSION")
+	if version == "" {
+		version = "dev"
+	}
+	namespace := os.Getenv("AB_NAMESPACE")
+	if namespace == "" {
+		namespace = "accelbyte"
+	}
+
+	shutdown, err := observability.InitTracing(ctx, serviceName, version, observability.AppTypeEventHandler, namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create tracer provider: %w", err)
+		logger.WarnContext(ctx, "tracing disabled", slog.String("error", err.Error()))
 	}
-	otel.SetTracerProvider(tracerProvider)
 
-	// Set Text Map Propagator
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			b3.New(),
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
+	// Trace every outgoing HTTP call, including AGS SDK calls.
+	http.DefaultTransport = observability.NewTracingRoundTripper()
 
 	logger.Info("telemetry initialized", "service", serviceName)
 
-	// Return shutdown function
-	shutdownFunc := func(ctx context.Context) error {
-		return tracerProvider.Shutdown(ctx)
-	}
-
-	return shutdownFunc, nil
+	return shutdown
 }

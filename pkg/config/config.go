@@ -30,10 +30,11 @@ type ABExtendConfig struct {
 
 // ServerConfig holds server-related settings
 type ServerConfig struct {
-	GRPCPort int    `env:"GRPC_PORT" envDefault:"6565"`
-	HTTPPort int    `env:"HTTP_PORT" envDefault:"8000"`
-	BasePath string `env:"BASE_PATH" envDefault:"/telemetry"`
-	LogLevel string `env:"LOG_LEVEL" envDefault:"info"`
+	GRPCPort  int    `env:"GRPC_PORT" envDefault:"6565"`
+	HTTPPort  int    `env:"HTTP_PORT" envDefault:"8000"`
+	BasePath  string `env:"BASE_PATH" envDefault:"/telemetry"`
+	LogLevel  string `env:"LOG_LEVEL" envDefault:"info"`
+	LogFormat string `env:"LOG_FORMAT" envDefault:"json"`
 }
 
 // ProcessorConfig holds async processing settings
